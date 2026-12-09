@@ -112,8 +112,13 @@ export class ReaderNavigation {
   turnPage(direction) {
     this.cancel('Reader turned a page');
     const source = this.surface.anchor;
-    this.surface.page(direction);
-    this.trail.depart(source, this.surface.anchor);
+    const result = this.surface.page(direction);
+    // A page at the document boundary clamps to the same scroll position.
+    // Such a turn did not move the reading window and must not grow the
+    // history stack (and must not replace the forward branch).
+    if (result?.moved) {
+      this.trail.depart(source, this.surface.anchor);
+    }
     this.onChange(null);
   }
 

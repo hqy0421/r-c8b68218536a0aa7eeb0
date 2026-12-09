@@ -1,5 +1,12 @@
 import { HeightIndex } from '../geometry/heights.js';
-import { planWindow, snapshotAnchor, resolveAnchor, overlapAt, pageTarget } from '../geometry/window.js';
+import {
+  planWindow,
+  snapshotAnchor,
+  resolveAnchor,
+  overlapAt,
+  pageTarget,
+  normalizeInsets,
+} from '../geometry/window.js';
 import { createBlock, inspectReading } from './block-view.js';
 import { BoxObserver } from './measurement.js';
 
@@ -16,6 +23,15 @@ export class ReadingSurface {
     this.margin = 500;
     this.ticket = null;
     this.disposed = false;
+    // Viewport-relative pixels covered by floating chrome (a toolbar laid over
+    // the reading pane instead of taking a grid row). Measured from the live
+    // DOM so growing the toolbar or injecting a cover bar is picked up.
+    this.insets = { top: 0, bottom: 0 };
+    this.toolbar =
+      document.getElementById('reader-toolbar') ??
+      document.querySelector('.reader-toolbar');
+    this.occluderObserver = new ResizeObserver(() => this.schedule('inset'));
+    if (this.toolbar) this.occluderObserver.observe(this.toolbar);
     this.reasons = new Set();
     this.counters = { commits: 0, mounted: 0, evicted: 0, corrections: 0, changed: 0 };
     this.observer = new BoxObserver(() => this.schedule('measure'));
@@ -27,7 +43,76 @@ export class ReadingSurface {
   }
 
   get anchor() {
-    return snapshotAnchor(this.catalog, this.heights, this.viewport.scrollTop);
+    this.measureInsets();
+    return snapshotAnchor(this.catalog, this.heights, this.viewport.scrollTop + this.insets.top);
+  }
+
+  // Measure how much of the scrollport's top/bottom edge is covered by chrome.
+  // The app toolbar is the primary occluder; explicit data hooks and a hit-test
+  // of the edge band also catch bars injected by a reading setup.
+  measureInsets() {
+    if (this.disposed || !this.viewport?.getBoundingClientRect) return this.insets;
+    let rect;
+    try {
+      rect = this.viewport.getBoundingClientRect();
+    } catch {
+      return this.insets;
+    }
+    if (rect.width < 1 || rect.height < 1) return this.insets;
+    let top = 0;
+    let bottom = 0;
+    const consider = element => {
+      if (!element || !element.getBoundingClientRect || !element.isConnected) return;
+      let box;
+      try {
+        box = element.getBoundingClientRect();
+      } catch {
+        return;
+      }
+      if (box.width < 2 || box.height < 2) return;
+      if (box.top <= rect.top + 1 && box.bottom > rect.top + 1) {
+        top = Math.max(top, Math.min(box.bottom, rect.bottom) - rect.top);
+      }
+      if (box.bottom >= rect.bottom - 1 && box.top < rect.bottom - 1) {
+        bottom = Math.max(bottom, rect.bottom - Math.max(box.top, rect.top));
+      }
+    };
+    try {
+      consider(this.toolbar);
+      for (const element of document.querySelectorAll('[data-reading-occluder]')) {
+        consider(element);
+      }
+      const centerX = rect.left + rect.width / 2;
+      for (const edgeY of [rect.top + 2, rect.bottom - 2]) {
+        const stack = document.elementsFromPoint?.(centerX, edgeY) ?? [];
+        for (const element of stack) {
+          // Skip the scrollport itself and its layout ancestors (the reader
+          // grid wraps the in-flow toolbar too), and skip reading content
+          // inside the virtual layer. Only floating chrome that actually
+          // overlaps the edge band is an occluder.
+          if (element === this.viewport) continue;
+          if (typeof element.contains === 'function' && element.contains(this.viewport)) continue;
+          if (this.layer?.contains(element) || this.canvas?.contains(element)) continue;
+          consider(element);
+        }
+      }
+    } catch {
+      return this.insets;
+    }
+    top = Math.max(0, Math.min(top, rect.height - 1));
+    bottom = Math.max(0, Math.min(bottom, rect.height - top - 1));
+    this.insets = { top: Math.round(top * 100) / 100, bottom: Math.round(bottom * 100) / 100 };
+    return this.insets;
+  }
+
+  setInsets(next) {
+    const insets = normalizeInsets(next);
+    this.insets = {
+      top: Math.min(insets.top, this.viewport.clientHeight - 1),
+      bottom: Math.min(insets.bottom, this.viewport.clientHeight - insets.top - 1),
+    };
+    this.schedule('inset');
+    return { ...this.insets };
   }
 
   setMargin(value) {
@@ -87,7 +172,13 @@ export class ReadingSurface {
   }
 
   applyAnchor(anchor) {
-    const result = resolveAnchor(this.catalog, this.heights, anchor, this.viewport.clientHeight);
+    const result = resolveAnchor(
+      this.catalog,
+      this.heights,
+      anchor,
+      this.viewport.clientHeight,
+      this.insets,
+    );
     if (result.ok && Math.abs(result.top - this.viewport.scrollTop) > .75) {
       this.viewport.scrollTop = result.top;
       this.counters.corrections++;
@@ -131,7 +222,14 @@ export class ReadingSurface {
   }
 
   seek(anchor) {
-    const result = resolveAnchor(this.catalog, this.heights, anchor, this.viewport.clientHeight);
+    this.measureInsets();
+    const result = resolveAnchor(
+      this.catalog,
+      this.heights,
+      anchor,
+      this.viewport.clientHeight,
+      this.insets,
+    );
     if (result.ok) {
       this.viewport.scrollTop = result.top;
       this.schedule('seek');
@@ -140,9 +238,18 @@ export class ReadingSurface {
   }
 
   page(direction) {
-    const top = pageTarget(this.heights, this.viewport.scrollTop, this.viewport.clientHeight, direction);
+    this.measureInsets();
+    const before = this.viewport.scrollTop;
+    const top = pageTarget(
+      this.heights,
+      before,
+      this.viewport.clientHeight,
+      direction,
+      this.insets,
+    );
     this.viewport.scrollTop = top;
     this.schedule('page');
+    return { target: top, moved: Math.abs(top - before) > 0.5 };
   }
 
   position(key) {
@@ -159,11 +266,14 @@ export class ReadingSurface {
 
   inspect() {
     const start = performance.now();
+    this.measureInsets();
     const entries = [...this.layer.children].map(node => inspectReading(node, this.viewport));
     return {
       anchor: this.anchor,
       width: this.viewport.clientWidth,
       viewport: this.viewport.clientHeight,
+      insets: { ...this.insets },
+      readableHeight: Math.max(1, this.viewport.clientHeight - this.insets.top - this.insets.bottom),
       scrollTop: this.viewport.scrollTop,
       totalHeight: this.heights.total,
       epoch: this.heights.epoch,
@@ -183,6 +293,7 @@ export class ReadingSurface {
   dispose() {
     this.disposed = true;
     this.viewportObserver.disconnect();
+    this.occluderObserver?.disconnect();
     this.viewport.removeEventListener('scroll', this.scroll);
     if (this.ticket !== null) cancelAnimationFrame(this.ticket);
     this.observer.close();
